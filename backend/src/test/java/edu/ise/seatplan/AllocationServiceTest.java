@@ -131,6 +131,11 @@ class AllocationServiceTest {
   List<String> students=List.of("1BI24IS001","1BI24IS002","1BI25IS001");Map<String,String> groups=Map.of(students.get(0),"3rd Semester",students.get(1),"3rd Semester",students.get(2),"5th Semester");
   var result=service.generateByRanges(students,List.of(1L),List.of(new RoomRange(1L,"1BI24IS001","1BI25IS001")),groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(result,students,List.of(1L),true);assertEquals(3,result.size());assertEquals(2,result.stream().filter(x->"MIXED".equals(x.phase())).count());assertEquals(1,result.stream().filter(x->"OVERFLOW".equals(x.phase())).count());
  }
+ @Test void regularRoomNeverExpandsSavedTwoPositionBenchesInMixedMode()throws Exception {
+  Room room=room(new Layout(List.of(new Column(java.util.stream.IntStream.range(0,4).mapToObj(i->new Bench(2,List.of())).toList()))));room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));
+  AllocationService service=new AllocationService(roomRepo,examRepo);assertEquals(8,service.seats(List.of(1L),false).size());assertEquals(8,service.seats(List.of(1L),true).size());
+  assertTrue(service.seats(List.of(1L),true).stream().allMatch(seat->seat.position()<=2));
+ }
  @Test void columnWiseDefaultLayoutUsesConfiguredPositionsForBothExamModes()throws Exception {
   Layout layout=new Layout(List.of(new Column(List.of(new Bench(1,List.of()),new Bench(3,List.of(2))))),"COLUMNS",true);
   Room configured=room(layout);configured.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(configured));
@@ -148,16 +153,46 @@ class AllocationServiceTest {
  @Test void mixedSpecialTwoPositionBenchPlacesBothSemestersSideBySide()throws Exception {
   Room lab=room(new Layout(List.of(new Column(List.of(new Bench(2,List.of(),1))))));lab.mode="SPECIAL";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(lab));List<String> students=List.of("1BI24IS001","1BI25IS001");Map<String,String> groups=Map.of(students.get(0),"3rd Semester",students.get(1),"5th Semester");var service=new AllocationService(roomRepo,examRepo);var result=service.generateByRanges(students,List.of(1L),List.of(new RoomRange(1L,"1BI24IS001","1BI25IS001")),groups,"MIXED","B_A_B","3rd Semester","5th Semester");service.validate(result,students,List.of(1L),true);assertEquals(2,result.size());assertTrue(result.stream().allMatch(a->a.seat().bench()==1));assertEquals(Set.of(1,2),result.stream().map(a->a.seat().position()).collect(java.util.stream.Collectors.toSet()));assertEquals(2,result.stream().map(a->groups.get(a.usn())).distinct().count());
  }
+ @Test void configuredTwoSeatDefaultRoomKeepsFixedSemesterOrderAcrossFourColumnsWithOverflow()throws Exception {
+  List<Column> columns=java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(
+   java.util.stream.IntStream.range(0,3).mapToObj(b->new Bench(2,List.of(),2)).toList())).toList();
+  Room room=room(new Layout(columns,"COLUMNS",true));room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));
+  List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();
+  for(int i=1;i<=10;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}
+  for(int i=1;i<=12;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}
+  AllocationService service=new AllocationService(roomRepo,examRepo);
+  assertEquals(24,service.seats(List.of(1L),false).size());assertEquals(24,service.seats(List.of(1L),true).size());
+  Map<String,Object> suggested=service.suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester","B_A_B");
+  assertEquals(22,suggested.get("assigned"));assertEquals(0,suggested.get("unassigned"));
+  @SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggested.get("ranges");
+  List<Assignment> placed=service.generateByRanges(students,List.of(1L),ranges,groups,"MIXED","B_A_B","3rd Semester","5th Semester");
+  service.validate(placed,students,List.of(1L),true);service.validateMixedPairing(placed,groups,List.of(1L));
+  assertEquals(22,placed.size());assertTrue(placed.stream().noneMatch(a->a.seat().position()>2));
+  assertTrue(placed.stream().collect(java.util.stream.Collectors.groupingBy(a->a.seat().column()+"|"+a.seat().bench())).values().stream().allMatch(bench->bench.size()<=2));
+  for(int column=1;column<=4;column++){
+   int c=column;
+   List<Assignment> columnAssignments=placed.stream().filter(a->a.seat().column().equals("C"+c)).toList();
+   assertTrue(columnAssignments.stream().filter(a->a.seat().position()==1).allMatch(a->"5th Semester".equals(groups.get(a.usn()))));
+   assertTrue(columnAssignments.stream().filter(a->a.seat().position()==2).allMatch(a->"3rd Semester".equals(groups.get(a.usn()))));
+   assertTrue(columnAssignments.stream().anyMatch(a->a.seat().position()==1));
+   assertTrue(columnAssignments.stream().anyMatch(a->a.seat().position()==2));
+  }
+ }
  @Test void actualRoom612LayoutPairsEveryOccupiedMiddleColumnBenchAcrossSemesters()throws Exception {
   List<Column> columns=List.of(new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(2,List.of(),1)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()));Room lab=room(new Layout(columns));lab.mode="SPECIAL";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(lab));List<String> eligible=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=8;i++){String usn="1BI24IS"+String.format("%03d",i);eligible.add(usn);groups.put(usn,"3rd Semester");}for(int i=1;i<=8;i++){String usn="1BI25IS"+String.format("%03d",i);eligible.add(usn);groups.put(usn,"5th Semester");}
   var service=new AllocationService(roomRepo,examRepo);List<RoomRange> ranges=List.of(new RoomRange(1L,"1BI24IS001","1BI25IS008"));var result=service.generateByRanges(eligible,List.of(1L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(result,eligible,List.of(1L),true);service.validateRanges(result,ranges);service.validateMixedPairing(result,groups,List.of(1L));
   assertEquals(16,result.stream().filter(a->"MIXED".equals(a.phase())).count());assertEquals(8,result.stream().filter(a->"3rd Semester".equals(groups.get(a.usn()))).count());
+  for(Assignment assignment:result.stream().filter(a->"MIXED".equals(a.phase())).toList()){
+   int column=Integer.parseInt(assignment.seat().column().substring(1)),position=assignment.seat().position();
+   boolean semesterAExpected=(column+position)%2==0;
+   assertEquals(semesterAExpected?"3rd Semester":"5th Semester",groups.get(assignment.usn()));
+  }
  }
  @Test void balancedRangeSuggestionsUseSemesterEligibilityAndActualLanes()throws Exception {
-  Room regular=room(new Layout(List.of(new Column(java.util.stream.IntStream.range(0,4).mapToObj(i->new Bench(2,List.of())).toList()))));regular.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(regular));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=10;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=2;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var suggestion=new AllocationService(roomRepo,examRepo).suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(10,suggestion.get("assigned"));assertEquals(2,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(8,counts.get(1L).get("3rd Semester"));assertEquals(2,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");assertEquals(Set.of("3rd Semester","5th Semester"),ranges.stream().map(RoomRange::semester).collect(java.util.stream.Collectors.toSet()));
+  Room regular=room(new Layout(List.of(new Column(java.util.stream.IntStream.range(0,4).mapToObj(i->new Bench(2,List.of())).toList()))));regular.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(regular));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=10;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=2;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var suggestion=new AllocationService(roomRepo,examRepo).suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(8,suggestion.get("assigned"));assertEquals(4,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(6,counts.get(1L).get("3rd Semester"));assertEquals(2,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");assertEquals(Set.of("3rd Semester","5th Semester"),ranges.stream().map(RoomRange::semester).collect(java.util.stream.Collectors.toSet()));
  }
  @Test void room603UnequalCohortsSuggestsClosestBalancedSequentialRanges()throws Exception {
-  Layout layout=new Layout(java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(java.util.stream.IntStream.range(0,5).mapToObj(b->new Bench(2,List.of())).toList())).toList());Room room=room(layout);room.name="603";room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=12;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=45;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var suggestion=new AllocationService(roomRepo,examRepo).suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(57,suggestion.get("assigned"));assertEquals(0,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(12,counts.get(1L).get("3rd Semester"));assertEquals(45,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");assertTrue(ranges.stream().filter(r->r.semester().equals("3rd Semester")).allMatch(r->r.startUsn().compareTo(r.endUsn())<=0));
+  Layout layout=new Layout(java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(java.util.stream.IntStream.range(0,5).mapToObj(b->new Bench(2,List.of())).toList())).toList());Room room=room(layout);room.name="603";room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=12;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=45;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var suggestion=new AllocationService(roomRepo,examRepo).suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(40,suggestion.get("assigned"));assertEquals(17,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(12,counts.get(1L).get("3rd Semester"));assertEquals(28,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");assertTrue(ranges.stream().filter(r->r.semester().equals("3rd Semester")).allMatch(r->r.startUsn().compareTo(r.endUsn())<=0));
  }
  @Test void balancedMixedRangesAllocateSingleSemesterOverflowForEitherMajority()throws Exception {
   Room room=room(new Layout(java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(java.util.stream.IntStream.range(0,5).mapToObj(b->new Bench(2,List.of())).toList())).toList()));room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));
@@ -181,10 +216,10 @@ class AllocationServiceTest {
   @SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");List<Assignment> assignments=service.generateByRanges(students,List.of(1L,2L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(assignments,students,List.of(1L,2L),true);service.validateRanges(assignments,ranges,groups);service.validateMixedPairing(assignments,groups,List.of(1L,2L));
  }
  @Test void pdfRoom603AllocatesThirtyStudentsPerAlternatingSectionSet()throws Exception {
-  Room room=room(new Layout(java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(java.util.stream.IntStream.range(0,5).mapToObj(b->new Bench(2,List.of())).toList())).toList()));room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=30;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=30;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var service=new AllocationService(roomRepo,examRepo);var suggestion=service.suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(30,counts.get(1L).get("3rd Semester"));assertEquals(30,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");var assignments=service.generateByRanges(students,List.of(1L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(assignments,students,List.of(1L),true);service.validateMixedPairing(assignments,groups,List.of(1L));for(List<Assignment> section:assignments.stream().collect(java.util.stream.Collectors.groupingBy(a->a.seat().column()+"|"+a.seat().position())).values())assertEquals(5,section.size());
+  Room room=room(new Layout(java.util.stream.IntStream.range(0,4).mapToObj(c->new Column(java.util.stream.IntStream.range(0,5).mapToObj(b->new Bench(2,List.of())).toList())).toList()));room.mode="DEFAULT";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(room));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=30;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=30;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var service=new AllocationService(roomRepo,examRepo);var suggestion=service.suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(20,counts.get(1L).get("3rd Semester"));assertEquals(20,counts.get(1L).get("5th Semester"));List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");List<String> selected=new ArrayList<>();selected.addAll(students.subList(0,20));selected.addAll(students.subList(30,50));var assignments=service.generateByRanges(selected,List.of(1L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(assignments,selected,List.of(1L),true);service.validateMixedPairing(assignments,groups,List.of(1L));for(List<Assignment> section:assignments.stream().collect(java.util.stream.Collectors.groupingBy(a->a.seat().column()+"|"+a.seat().position())).values())assertEquals(5,section.size());
  }
  @Test void room612EightVersusThirtySuggestsBalancedEightStudentRanges()throws Exception {
-  Layout layout=new Layout(List.of(new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(2,List.of(),1)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList())));Room lab=room(layout);lab.mode="SPECIAL";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(lab));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=8;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=30;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var service=new AllocationService(roomRepo,examRepo);var suggestion=service.suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(36,suggestion.get("assigned"));assertEquals(2,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(8,counts.get(1L).get("3rd Semester"));assertEquals(28,counts.get(1L).get("5th Semester"));@SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");List<String> selected=students.subList(0,36);List<Assignment> allocation=service.generateByRanges(selected,List.of(1L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(allocation,selected,List.of(1L),true);service.validateMixedPairing(allocation,groups,List.of(1L));
+  Layout layout=new Layout(List.of(new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(2,List.of(),1)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList())));Room lab=room(layout);lab.mode="SPECIAL";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(lab));List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=8;i++){String u="1BI25IS"+String.format("%03d",i);students.add(u);groups.put(u,"3rd Semester");}for(int i=1;i<=30;i++){String u="1BI24IS"+String.format("%03d",i);students.add(u);groups.put(u,"5th Semester");}var service=new AllocationService(roomRepo,examRepo);var suggestion=service.suggestMixedRanges(students,List.of(1L),groups,"3rd Semester","5th Semester");assertEquals(33,suggestion.get("assigned"));assertEquals(5,suggestion.get("unassigned"));Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");assertEquals(8,counts.get(1L).get("3rd Semester"));assertEquals(25,counts.get(1L).get("5th Semester"));@SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");List<String> selected=students.subList(0,33);List<Assignment> allocation=service.generateByRanges(selected,List.of(1L),ranges,groups,"MIXED","A_B_A","3rd Semester","5th Semester");service.validate(allocation,selected,List.of(1L),true);service.validateMixedPairing(allocation,groups,List.of(1L));
  }
  @Test void generatedRoom612AssignmentsAreSavedAndReloadWithoutSameSemesterPairs()throws Exception {
   List<Column> columns=List.of(new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(2,List.of(),1)).toList()),new Column(java.util.stream.IntStream.range(0,5).mapToObj(i->new Bench(3,List.of(),2)).toList()));Room lab=room(new Layout(columns));lab.mode="SPECIAL";when(roomRepo.findAllById(List.of(1L))).thenReturn(List.of(lab));List<String> eligible=new ArrayList<>();Map<String,String> groups=new HashMap<>();for(int i=1;i<=8;i++){String usn="1BI24IS"+String.format("%03d",i);eligible.add(usn);groups.put(usn,"3rd Semester");}for(int i=1;i<=8;i++){String usn="1BI25IS"+String.format("%03d",i);eligible.add(usn);groups.put(usn,"5th Semester");}
@@ -266,5 +301,72 @@ class AllocationServiceTest {
   Map<String,Object> only=service.suggestRanges(List.of(two.get(0)),List.of(1L),0);
   assertEquals(0,only.get("shiftStep"));
   assertEquals(0,only.get("nextOffset"));
+ }
+ @Test void mixedSuggestionsRotateContiguousBlocksForBothSemesters()throws Exception {
+  List<Long> ids=List.of(1L,2L,3L,4L);List<Room> rooms=new ArrayList<>();
+  for(Long id:ids){Room r=room(new Layout(List.of(new Column(java.util.stream.IntStream.range(0,30).mapToObj(i->new Bench(2,List.of())).toList()))));r.id=id;r.mode="SPECIAL";rooms.add(r);}
+  when(roomRepo.findAllById(ids)).thenReturn(rooms);
+  List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();
+  for(int i=1;i<=80;i++){String a="1BI24IS"+String.format("%03d",i),b="1BI25IS"+String.format("%03d",i);students.add(a);students.add(b);groups.put(a,"3rd Semester");groups.put(b,"5th Semester");}
+  AllocationService service=new AllocationService(roomRepo,examRepo);List<Map<String,Object>> suggestions=new ArrayList<>();
+  for(int offset=0;offset<4;offset++)suggestions.add(service.suggestMixedRanges(students,ids,groups,"3rd Semester","5th Semester","B_A_B",offset));
+  for(String semester:List.of("3rd Semester","5th Semester")){
+   List<Map<Long,String>> starts=new ArrayList<>();
+   for(Map<String,Object> suggestion:suggestions){@SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");Map<Long,String> byRoom=new HashMap<>();
+    for(RoomRange range:ranges)if(semester.equals(range.semester())){assertTrue(range.startUsn().compareTo(range.endUsn())<=0);byRoom.put(range.roomId(),range.startUsn());}
+    assertEquals(4,byRoom.size());starts.add(byRoom);
+   }
+   for(int i=0;i<4;i++)assertNotEquals(starts.get(i),starts.get((i+1)%4),"semester blocks should rotate on each click");
+  }
+  assertEquals(160,suggestions.get(0).get("assigned"));assertEquals(0,suggestions.get(0).get("unassigned"));
+ }
+ @Test void unequalRoomMixedSuggestionsRespectEachRoomCapacityAcrossSixOffsets()throws Exception {
+  List<Long> ids=List.of(1L,2L,3L,4L,5L,6L);List<Integer> capacities=List.of(84,84,84,84,48,80);List<Room> rooms=new ArrayList<>();
+  for(int i=0;i<ids.size();i++){
+   int cap=capacities.get(i);Layout layout=new Layout(List.of(new Column(java.util.stream.IntStream.range(0,cap/2).mapToObj(j->new Bench(2,List.of())).toList())));
+   Room r=room(layout);r.id=ids.get(i);r.name=i==4?"Room 618":"Room "+ids.get(i);r.mode="SPECIAL";rooms.add(r);
+  }
+  when(roomRepo.findAllById(ids)).thenReturn(rooms);
+  List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();
+  for(int i=1;i<=206;i++){String a="1BI24IS"+String.format("%03d",i),b="1BI25IS"+String.format("%03d",i);students.add(a);students.add(b);groups.put(a,"3rd Semester");groups.put(b,"5th Semester");}
+  AllocationService service=new AllocationService(roomRepo,examRepo);List<Map<String,Object>> rounds=new ArrayList<>();
+  for(int offset=0;offset<6;offset++)rounds.add(service.suggestMixedRanges(students,ids,groups,"3rd Semester","5th Semester","B_A_B",offset));
+  List<Map<Long,Map<String,Integer>>> countsByRound=new ArrayList<>();
+  for(Map<String,Object> result:rounds){
+   assertEquals(412,result.get("assigned"));assertEquals(0,result.get("unassigned"));
+   @SuppressWarnings("unchecked") Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)result.get("roomCounts");
+   @SuppressWarnings("unchecked") Map<Long,Integer> available=(Map<Long,Integer>)result.get("roomCapacity");countsByRound.add(counts);
+   int assigned=0;for(Long id:ids){int roomAssigned=counts.get(id).values().stream().mapToInt(Integer::intValue).sum();assertTrue(roomAssigned<=available.get(id),"room "+id+" exceeds its capacity");assigned+=roomAssigned;}
+   assertEquals(412,assigned);
+   @SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)result.get("ranges");
+   for(String semester:List.of("3rd Semester","5th Semester"))for(Long id:ids){List<RoomRange> own=ranges.stream().filter(x->x.roomId().equals(id)&&semester.equals(x.semester())).toList();assertTrue(own.size()<=1,"a room must have one contiguous serial range per semester");if(!own.isEmpty())assertTrue(own.get(0).startUsn().compareTo(own.get(0).endUsn())<=0);}
+  }
+  for(int i=0;i<5;i++)for(String semester:List.of("3rd Semester","5th Semester")){
+   @SuppressWarnings("unchecked") List<RoomRange> before=(List<RoomRange>)rounds.get(i).get("ranges");
+   @SuppressWarnings("unchecked") List<RoomRange> after=(List<RoomRange>)rounds.get(i+1).get("ranges");
+   Map<Long,String> beforeByRoom=new HashMap<>(),afterByRoom=new HashMap<>();
+   before.stream().filter(x->semester.equals(x.semester())).forEach(x->beforeByRoom.put(x.roomId(),x.startUsn()));
+   after.stream().filter(x->semester.equals(x.semester())).forEach(x->afterByRoom.put(x.roomId(),x.startUsn()));
+   assertNotEquals(beforeByRoom,afterByRoom);
+  }
+ }
+ @Test void unequalCohortSpillUsesRemainingSingleSeatsAndPreviewsAtEveryOffset()throws Exception {
+  List<Long> ids=List.of(1L,2L,3L,4L,5L);List<Integer> capacities=List.of(84,72,80,84,92);List<Room> rooms=new ArrayList<>();
+  for(int i=0;i<ids.size();i++){int capacity=capacities.get(i);Room r=room(new Layout(List.of(new Column(java.util.stream.IntStream.range(0,capacity/2).mapToObj(j->new Bench(2,List.of())).toList()))));r.id=ids.get(i);r.name=List.of("603 mix","606 mix","605 mix","Room 4","Room 5").get(i);r.mode="SPECIAL";rooms.add(r);}
+  when(roomRepo.findAllById(ids)).thenReturn(rooms);
+  List<String> students=new ArrayList<>();Map<String,String> groups=new HashMap<>();
+  for(int i=1;i<=198;i++){String usn="1BI24IS"+String.format("%03d",i);students.add(usn);groups.put(usn,"3rd Semester");}
+  for(int i=1;i<=209;i++){String usn="1BI25IS"+String.format("%03d",i);students.add(usn);groups.put(usn,"5th Semester");}
+  AllocationService service=new AllocationService(roomRepo,examRepo);
+  for(int offset=0;offset<5;offset++){
+   Map<String,Object> suggestion=service.suggestMixedRanges(students,ids,groups,"3rd Semester","5th Semester","B_A_B",offset);
+   assertEquals(407,suggestion.get("assigned"));assertEquals(0,suggestion.get("unassigned"));
+   @SuppressWarnings("unchecked") Map<Long,Map<String,Integer>> counts=(Map<Long,Map<String,Integer>>)suggestion.get("roomCounts");
+   @SuppressWarnings("unchecked") Map<Long,Integer> roomCapacity=(Map<Long,Integer>)suggestion.get("roomCapacity");
+   for(Long id:ids)assertTrue(counts.get(id).values().stream().mapToInt(Integer::intValue).sum()<=roomCapacity.get(id),"room "+id+" exceeds available seats");
+   @SuppressWarnings("unchecked") List<RoomRange> ranges=(List<RoomRange>)suggestion.get("ranges");
+   List<Assignment> preview=service.generateByRanges(students,ids,ranges,groups,"MIXED","B_A_B","3rd Semester","5th Semester");
+   service.validate(preview,students,ids,true);service.validateMixedPairing(preview,groups,ids);assertEquals(407,preview.size());
+  }
  }
 }

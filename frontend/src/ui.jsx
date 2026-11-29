@@ -35,6 +35,7 @@ function LayoutEditor({ value, onChange, mode }) {
   function update(fn) {
     onChange({
       ...layout,
+      columnWise: true,
       columns: layout.columns.map((c, ci) => ({
         ...c,
         benches: c.benches.map((b, bi) =>
@@ -59,11 +60,11 @@ function LayoutEditor({ value, onChange, mode }) {
           const positions =
             mode === "DEFAULT" && !layout.columnWise
               ? mixed
-                ? 3
-                : 2
+                ? Math.min(3, b.positions)
+                : Math.min(2, b.positions)
               : mixed
                 ? b.positions
-                : (b.singlePositions ?? b.positions);
+                : Math.min(b.positions, b.singlePositions ?? b.positions);
           return (
             n +
             Math.max(
@@ -261,8 +262,8 @@ function LayoutEditor({ value, onChange, mode }) {
       </div>}
       <small>
         Blocked physical positions are unavailable in either exam mode. Regular
-        classrooms use 2 positions per bench for one semester and 3 for two
-        semesters until column-wise settings are applied; blocked positions stay unavailable.
+        classrooms use at most 2 configured positions per bench for one semester
+        and at most 3 for two semesters; configured capacities stay hard limits.
       </small>
     </div>
   );
@@ -311,11 +312,11 @@ function effectiveLayout(room, mixed) {
         const positions =
           room.mode === "DEFAULT" && !saved.columnWise
             ? mixed
-              ? 3
-              : 2
+              ? Math.min(3, b.positions)
+              : Math.min(2, b.positions)
             : mixed
               ? b.positions
-              : (b.singlePositions ?? b.positions);
+              : Math.min(b.positions, b.singlePositions ?? b.positions);
         return {
           ...b,
           positions,
@@ -988,7 +989,24 @@ function App() {
   async function saveRoom(e) {
     e.preventDefault();
     try {
-      const x = { ...roomForm, layoutJson: JSON.stringify(roomForm.layout) };
+      const layout = roomForm.layout;
+      const configuredLayout = layout?.columnWise
+        ? {
+            ...layout,
+            columns: layout.columns.map((column) => ({
+              ...column,
+              benches: column.benches.map((bench) => ({
+                ...bench,
+                positions: Math.max(1, +bench.positions || 1),
+                singlePositions: Math.min(
+                  Math.max(1, +bench.positions || 1),
+                  Math.max(0, +(bench.singlePositions ?? bench.positions) || 0),
+                ),
+              })),
+            })),
+          }
+        : layout;
+      const x = { ...roomForm, layoutJson: JSON.stringify(configuredLayout) };
       delete x.layout;
       await api.room(x, roomForm.id);
       setRoomForm(null);
@@ -1012,7 +1030,8 @@ function App() {
       }
     if (active?.seatingMode === "MIXED")
       for (const room of rooms.filter((r) => chosen.includes(r.id))) {
-        const layout = effectiveLayout(room, true), lanes = [];
+        const layout = effectiveLayout(room, true), lanes = [],
+          alternatingColumns = layout.columns.some((column) => column.benches.some((bench) => bench.positions >= 3));
         for (let ci = 0; ci < layout.columns.length; ci++) {
           const column = layout.columns[ci];
           const maxPositions = Math.max(0, ...column.benches.map((b) => b.positions));
@@ -1032,7 +1051,7 @@ function App() {
             if (groups.size > 1)
               return `${room.name}, column ${ci + 1}, position ${position} must contain one semester throughout the section.`;
             lanes.push({
-              index: lanes.length,
+              parity: ((alternatingColumns ? ci : 0) + position - 1) % 2,
               semester: occupants.length ? [...groups][0] : "",
               column: `C${ci + 1}`,
               position,
@@ -1043,7 +1062,7 @@ function App() {
         if (first)
           for (const lane of lanes) {
             if (!lane.semester) continue;
-            const expected = (lane.index - first.index) % 2 === 0
+            const expected = lane.parity === first.parity
               ? first.semester
               : first.semester === active.semester
                 ? active.semesterB
@@ -1063,14 +1082,6 @@ function App() {
             bench.blocked.includes(overflow.seat.position)
           )
             return `${room.name} overflow must use an unblocked single-semester position.`;
-          const lane = lanes.find(
-            (entry) =>
-              entry.semester &&
-              entry.column === overflow.seat.column &&
-              entry.position === overflow.seat.position,
-          );
-          if (lane && lane.semester !== studentGroups[overflow.usn])
-            return `${room.name} overflow conflicts with a mixed seating section.`;
         }
       }
     return "";
