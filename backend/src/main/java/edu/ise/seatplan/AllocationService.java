@@ -5,6 +5,7 @@ import java.util.*;
 
 @Service
 class AllocationService {
+    private record RoomPlacement(int cohort, Seat seat, String phase) {}
     final RoomRepository rooms;
     final ExamRepository exams;
 
@@ -37,11 +38,11 @@ class AllocationService {
         Layout saved = Json.layout(room.layoutJson);
         boolean regular = "DEFAULT".equalsIgnoreCase(room.mode);
         List<Column> columns = saved.columns().stream().map(c -> new Column(c.benches().stream().map(b -> {
-            int positions = regular && !saved.columnWise()
-                    ? Math.min(mixed ? 3 : 2, b.positions())
+            int positions = regular ? (mixed && b.positions() == 2 ? 3 : b.positions())
                     : (mixed ? b.positions() : Math.min(b.positions(),
                             b.singlePositions() == null ? b.positions() : b.singlePositions()));
-            return new Bench(positions, b.blocked().stream().filter(p -> p <= positions).toList(), b.singlePositions());
+            List<Integer> blocked = regular || b.blocked() == null ? List.of() : b.blocked().stream().filter(p -> p <= positions).toList();
+            return new Bench(positions, blocked, b.singlePositions());
         }).toList())).toList();
         return new Layout(columns, saved.orientation(), saved.columnWise());
     }
@@ -118,91 +119,74 @@ class AllocationService {
 
     Map<String, Object> suggestMixedRanges(List<String> usns, List<Long> ids, Map<String, String> groups,
             String semesterA, String semesterB, String mixPattern, int requestedOffset) throws Exception {
-        Map<Long, List<Seat>> roomSeats = new LinkedHashMap<>();
-        Map<Long, List<Seat>> singleRoomSeats = new LinkedHashMap<>();
-        Map<Long, Integer> evenCapacity = new LinkedHashMap<>(), oddCapacity = new LinkedHashMap<>();
-        for (Long id : ids) roomSeats.put(id, new ArrayList<>());
-        for (Seat seat : seats(ids, true)) roomSeats.computeIfAbsent(seat.roomId(), k -> new ArrayList<>()).add(seat);
-        for (Long id : ids) singleRoomSeats.put(id, new ArrayList<>());
-        for (Seat seat : seats(ids, false)) singleRoomSeats.computeIfAbsent(seat.roomId(), k -> new ArrayList<>()).add(seat);
-        for (Long id : ids) {
-            List<List<Seat>> lanes = lanes(roomSeats.getOrDefault(id, List.of()));
-            int even = 0, odd = 0;
-            for (int i = 0; i < lanes.size(); i++) {
-                if (i % 2 == 0) even += lanes.get(i).size(); else odd += lanes.get(i).size();
-            }
-            evenCapacity.put(id, even); oddCapacity.put(id, odd);
-        }
+        Map<Long, List<Seat>> roomSeats = seatsByRoom(ids, true);
+        Map<Long, List<Seat>> singleRoomSeats = seatsByRoom(ids, false);
+        Map<Long, Set<Integer>> alternatingColumns = rooms.findAllById(ids).stream()
+                .collect(java.util.stream.Collectors.toMap(room -> room.id, this::alternatingColumns));
         List<String> normalized = usns.stream().map(this::normalize).sorted(String.CASE_INSENSITIVE_ORDER).toList();
-        List<Long> rotatableRooms = ids.stream().filter(id -> !roomSeats.getOrDefault(id, List.of()).isEmpty()
-                || !singleRoomSeats.getOrDefault(id, List.of()).isEmpty()).toList();
+        List<Long> rotatableRooms = ids.stream().filter(id -> !roomSeats.getOrDefault(id, List.of()).isEmpty()).toList();
         int offset = rotatableRooms.isEmpty() ? 0 : Math.floorMod(requestedOffset, rotatableRooms.size());
-        List<String> ordered = normalized;
         List<Long> roomOrder = rotateRooms(rotatableRooms, offset);
-        List<String> a = ordered.stream().filter(u -> semesterA.equals(groups.get(u))).toList();
-        List<String> b = ordered.stream().filter(u -> semesterB.equals(groups.get(u))).toList();
-        if (a.size() + b.size() != ordered.size())
+        List<String> a = normalized.stream().filter(u -> semesterA.equals(groups.get(u))).toList();
+        List<String> b = normalized.stream().filter(u -> semesterB.equals(groups.get(u))).toList();
+        if (a.size() + b.size() != normalized.size())
             throw new IllegalArgumentException("Every eligible student must map to one of the two selected semesters.");
-        Set<Seat> allConfiguredSeats = new HashSet<>();
-        roomSeats.values().forEach(allConfiguredSeats::addAll);
-        singleRoomSeats.values().forEach(allConfiguredSeats::addAll);
-        int totalCapacity = allConfiguredSeats.size();
+
         Map<Long, Integer> balancedCapacity = new LinkedHashMap<>();
         for (Long id : ids) {
-            int even = evenCapacity.get(id), odd = oddCapacity.get(id);
-            balancedCapacity.put(id, Math.min(even, odd));
+            int[] laneCapacity = laneCapacities(roomSeats.getOrDefault(id, List.of()), alternatingColumns.getOrDefault(id, Set.of()));
+            balancedCapacity.put(id, Math.min(laneCapacity[0], laneCapacity[1]));
         }
         int balancedEach = Math.min(Math.min(a.size(), b.size()),
                 balancedCapacity.values().stream().mapToInt(Integer::intValue).sum());
         Map<Long, Integer> quotaA = apportion(balancedEach, balancedCapacity, roomOrder);
         Map<Long, Integer> quotaB = new LinkedHashMap<>(quotaA);
-        String overflowSemester = a.size() > b.size() ? semesterA : semesterB;
-        Map<Long, List<Assignment>> plannedMixed = new LinkedHashMap<>();
-        int planCursorA = 0, planCursorB = 0;
-        for (Long id : roomOrder) {
-            int pairs = quotaA.get(id);
-            List<String> pairedA = a.subList(planCursorA, planCursorA + pairs);
-            List<String> pairedB = b.subList(planCursorB, planCursorB + pairs);
-            plannedMixed.put(id, assignMixed(concat(pairedA, pairedB), roomSeats.get(id), singleRoomSeats.get(id),
-                    groups, mixPattern, semesterA, semesterB));
-            planCursorA += pairs; planCursorB += pairs;
-        }
-        Map<Long, Integer> overflowCapacity = new LinkedHashMap<>();
-        for (Long id : ids) {
-            int baseCount = quotaA.getOrDefault(id, 0) + quotaB.getOrDefault(id, 0);
-            int roomSpare = Math.max(0, roomCapacityOf(id, roomSeats, singleRoomSeats) - baseCount);
-            int physicallyPlaceable = availableOverflowSeats(singleRoomSeats.get(id), plannedMixed.get(id)).size();
-            overflowCapacity.put(id, Math.min(roomSpare, physicallyPlaceable));
-        }
-        int baseLarger = overflowSemester.equals(semesterA)
-                ? quotaA.values().stream().mapToInt(Integer::intValue).sum()
-                : quotaB.values().stream().mapToInt(Integer::intValue).sum();
-        int largerPopulation = overflowSemester.equals(semesterA) ? a.size() : b.size();
-        int overflowCount = Math.min(Math.max(0, largerPopulation - baseLarger), overflowCapacity.values().stream()
-                .mapToInt(Integer::intValue).sum());
-        Map<Long, Integer> overflowByRoom = apportionOverflow(overflowCount, overflowCapacity, roomOrder);
         Map<Long, Integer> totalA = new LinkedHashMap<>(quotaA), totalB = new LinkedHashMap<>(quotaB);
-        if (overflowSemester.equals(semesterA))
-            overflowByRoom.forEach((id, n) -> totalA.compute(id, (k, v) -> v + n));
-        else
-            overflowByRoom.forEach((id, n) -> totalB.compute(id, (k, v) -> v + n));
+        for (Long id : ids)
+            placeMixedRoom(roomSeats.getOrDefault(id, List.of()), singleRoomSeats.getOrDefault(id, List.of()),
+                    totalA.getOrDefault(id, 0), totalB.getOrDefault(id, 0), mixPattern,
+                    alternatingColumns.getOrDefault(id, Set.of()));
+
+        int remainingA = a.size() - totalA.values().stream().mapToInt(Integer::intValue).sum();
+        int remainingB = b.size() - totalB.values().stream().mapToInt(Integer::intValue).sum();
+        List<Long> overflowOrder = new ArrayList<>(roomOrder);
+        Collections.reverse(overflowOrder);
+        boolean progress = true;
+        while (progress && (remainingA > 0 || remainingB > 0)) {
+            progress = false;
+            for (int cohort : (remainingA >= remainingB ? List.of(0, 1) : List.of(1, 0))) {
+                int remaining = cohort == 0 ? remainingA : remainingB;
+                if (remaining <= 0) continue;
+                for (Long id : overflowOrder) {
+                    if (remaining <= 0) break;
+                    while (remaining > 0) {
+                        int countA = totalA.getOrDefault(id, 0), countB = totalB.getOrDefault(id, 0);
+                        try {
+                            List<RoomPlacement> trial = placeMixedRoom(roomSeats.getOrDefault(id, List.of()),
+                                    singleRoomSeats.getOrDefault(id, List.of()), countA + (cohort == 0 ? 1 : 0),
+                                    countB + (cohort == 1 ? 1 : 0), mixPattern,
+                                    alternatingColumns.getOrDefault(id, Set.of()));
+                            // Feasibility is decided by the same placement engine used by generation.
+                            if (cohort == 0) { totalA.put(id, countA + 1); remainingA--; }
+                            else { totalB.put(id, countB + 1); remainingB--; }
+                            remaining--; progress = true;
+                        } catch (IllegalArgumentException cannotFit) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         int assignedA = totalA.values().stream().mapToInt(Integer::intValue).sum();
         int assignedB = totalB.values().stream().mapToInt(Integer::intValue).sum();
         Map<Long, Integer> roomCapacity = new LinkedHashMap<>();
         for (Long id : roomOrder) {
-            Set<Seat> configured = new HashSet<>(roomSeats.get(id));
-            configured.addAll(singleRoomSeats.get(id));
-            roomCapacity.put(id, configured.size());
+            roomCapacity.put(id, roomSeats.getOrDefault(id, List.of()).size());
         }
         List<RoomRange> ranges = new ArrayList<>();
         int cursorA = 0, cursorB = 0;
         Map<Long, Map<String, Integer>> roomCounts = new LinkedHashMap<>();
         for (Long id : ids) roomCounts.put(id, new LinkedHashMap<>(Map.of(semesterA, 0, semesterB, 0)));
-        // Build each semester's serial slices before assigning them to rooms. Rotating
-        // rooms first only moved the slice boundaries; equal capacities then produced
-        // the same ranges on every click. Each destination keeps its own quota: only
-        // the order in which those room-sized slices are taken from the serial list
-        // changes. This preserves the hard room capacity cap when room sizes differ.
         for (int block = 0; block < rotatableRooms.size(); block++) {
             Long targetRoom = rotatableRooms.get(Math.floorMod(block + offset, rotatableRooms.size()));
             int countA = totalA.getOrDefault(targetRoom, 0), countB = totalB.getOrDefault(targetRoom, 0);
@@ -219,9 +203,10 @@ class AllocationService {
         }
         int assigned = assignedA + assignedB;
         int shiftStep = assigned == 0 || rotatableRooms.size() < 2 ? 0 : 1;
+        int totalCapacity = roomCapacity.values().stream().mapToInt(Integer::intValue).sum();
         return Map.of("ranges", ranges, "capacity", totalCapacity, "assigned", assigned,
-                "unassigned", usns.size() - assignedA - assignedB, "roomCounts", roomCounts,
-                "roomCapacity", roomCapacity, "studentOrder", ordered, "shiftOffset", offset,
+                "unassigned", usns.size() - assigned, "roomCounts", roomCounts,
+                "roomCapacity", roomCapacity, "studentOrder", normalized, "shiftOffset", offset,
                 "nextOffset", rotatableRooms.isEmpty() ? 0 : (offset + shiftStep) % rotatableRooms.size(), "shiftStep", shiftStep);
     }
 
@@ -237,31 +222,84 @@ class AllocationService {
         return result;
     }
 
-    private List<String> concat(List<String> a, List<String> b) {
-        List<String> all = new ArrayList<>(a); all.addAll(b); return all;
+    private Map<Long, List<Seat>> seatsByRoom(List<Long> ids, boolean mixed) throws Exception {
+        Map<Long, List<Seat>> result = new LinkedHashMap<>();
+        for (Long id : ids) result.put(id, new ArrayList<>());
+        for (Seat seat : seats(ids, mixed)) result.computeIfAbsent(seat.roomId(), ignored -> new ArrayList<>()).add(seat);
+        return result;
     }
 
-    private int roomCapacityOf(Long id, Map<Long, List<Seat>> mixed, Map<Long, List<Seat>> single) {
-        Set<Seat> all = new HashSet<>(mixed.getOrDefault(id, List.of()));
-        all.addAll(single.getOrDefault(id, List.of()));
-        return all.size();
+    int[] laneCapacities(List<Seat> roomSeats, Set<Integer> alternatingColumns) {
+        int[] capacity = new int[2];
+        for (List<Seat> lane : lanes(roomSeats))
+            capacity[laneParity(lane.get(0), alternatingColumns)] += lane.size();
+        return capacity;
     }
 
-    private List<Seat> availableOverflowSeats(List<Seat> singleSeats, List<Assignment> mixedAssignments) {
-        Set<Seat> occupied = mixedAssignments.stream().map(Assignment::seat).collect(java.util.stream.Collectors.toSet());
-        // Overflow students are seated singly in any still-empty physical position.
-        // The alternating lane rule applies to paired mixed assignments; applying it
-        // to overflow as well strands usable seats whenever cohort sizes differ.
-        return singleSeats.stream().filter(seat -> !occupied.contains(seat)).toList();
+    private Set<Integer> alternatingColumns(Room room) {
+        try {
+            Layout layout = effectiveLayout(room, true);
+            Set<Integer> result = new HashSet<>();
+            for (int column = 0; column < layout.columns().size(); column++)
+                if (layout.columns().get(column).benches().stream().anyMatch(bench -> bench.positions() >= 3))
+                    result.add(column + 1);
+            return result;
+        } catch (Exception error) {
+            throw new IllegalArgumentException("Could not read room layout for mixed placement.", error);
+        }
     }
 
-    private String laneKey(Seat seat) {
-        return seat.column() + "|" + seat.position();
+    private List<RoomPlacement> placeMixedRoom(List<Seat> mixedSeats, List<Seat> singleSeats,
+            int countA, int countB, String pattern, Set<Integer> alternatingColumns) {
+        int capacity = mixedSeats.size();
+        if (countA < 0 || countB < 0 || countA + countB > capacity)
+            throw new IllegalArgumentException("Room capacity exceeded.");
+        List<List<Seat>> roomLanes = lanes(mixedSeats);
+        List<Integer> parities = roomLanes.stream()
+                .map(lane -> laneParity(lane.get(0), alternatingColumns)).toList();
+        int[] laneCapacity = new int[2];
+        for (int i = 0; i < roomLanes.size(); i++) laneCapacity[parities.get(i)] += roomLanes.get(i).size();
+        boolean requestedAFirst = "A_B_A".equals(pattern);
+        boolean aFirst = chooseLanePhase(countA, countB, laneCapacity[0], laneCapacity[1], requestedAFirst);
+        int aParity = aFirst ? 0 : 1, bParity = 1 - aParity;
+        int paired = Math.min(Math.min(countA, countB), Math.min(laneCapacity[aParity], laneCapacity[bParity]));
+        List<Integer> aIndexes = new ArrayList<>(), bIndexes = new ArrayList<>();
+        for (int i = 0; i < parities.size(); i++)
+            (parities.get(i) == aParity ? aIndexes : bIndexes).add(i);
+        Set<Seat> singleSeatSet = new HashSet<>(singleSeats);
+        List<Integer> aLaneCounts = fillPreferredLanes(paired, roomLanes, aIndexes, singleSeatSet);
+        List<Integer> bLaneCounts = fillPreferredLanes(paired, roomLanes, bIndexes, singleSeatSet);
+        Map<Integer, Integer> assignedPerLane = new HashMap<>();
+        for (int i = 0; i < aIndexes.size(); i++) assignedPerLane.put(aIndexes.get(i), aLaneCounts.get(i));
+        for (int i = 0; i < bIndexes.size(); i++) assignedPerLane.put(bIndexes.get(i), bLaneCounts.get(i));
+        List<RoomPlacement> result = new ArrayList<>();
+        Set<Seat> occupied = new HashSet<>();
+        for (int i = 0; i < roomLanes.size(); i++) {
+            int cohort = parities.get(i) == aParity ? 0 : 1;
+            int laneCount = assignedPerLane.getOrDefault(i, 0);
+            for (int seatIndex = 0; seatIndex < laneCount; seatIndex++) {
+                Seat seat = roomLanes.get(i).get(seatIndex);
+                result.add(new RoomPlacement(cohort, seat, "MIXED"));
+                occupied.add(seat);
+            }
+        }
+        int remainingA = countA - paired, remainingB = countB - paired;
+        List<Seat> overflowSeats = mixedSeats.stream().filter(seat -> !occupied.contains(seat)).toList();
+        if (remainingA + remainingB > overflowSeats.size())
+            throw new IllegalArgumentException("Room capacity exceeded.");
+        boolean aOverflowFirst = remainingA > remainingB || (remainingA == remainingB && requestedAFirst);
+        int cursor = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            int cohort = (pass == 0) == aOverflowFirst ? 0 : 1;
+            int remaining = cohort == 0 ? remainingA : remainingB;
+            for (int i = 0; i < remaining; i++) result.add(new RoomPlacement(cohort, overflowSeats.get(cursor++), "OVERFLOW"));
+        }
+        return result;
     }
 
-    private int laneParity(Seat seat, boolean alternatingColumns) {
-        int column = Integer.parseInt(seat.column().substring(1)) - 1;
-        return Math.floorMod((alternatingColumns ? column : 0) + seat.position() - 1, 2);
+    private int laneParity(Seat seat, Set<Integer> alternatingColumns) {
+        int column = Integer.parseInt(seat.column().substring(1));
+        return Math.floorMod((alternatingColumns.contains(column) ? column - 1 : 0) + seat.position() - 1, 2);
     }
 
     private Map<Long, Integer> apportion(int count, Map<Long, Integer> capacities, List<Long> order) {
@@ -281,19 +319,6 @@ class AllocationService {
                 out.compute(id, (k, v) -> v + 1); placed++; progressed = true;
             }
             if (!progressed) break;
-        }
-        return out;
-    }
-
-    private Map<Long, Integer> apportionOverflow(int count, Map<Long, Integer> capacities, List<Long> order) {
-        Map<Long, Integer> out = new LinkedHashMap<>();
-        for (Long id : order) out.put(id, 0);
-        int remaining = count;
-        for (int i = order.size() - 1; i >= 0 && remaining > 0; i--) {
-            Long id = order.get(i);
-            int assigned = Math.min(remaining, capacities.getOrDefault(id, 0));
-            out.put(id, assigned);
-            remaining -= assigned;
         }
         return out;
     }
@@ -324,6 +349,8 @@ class AllocationService {
             Map<String, String> groups, String seatingMode, String mixPattern, String semesterA, String semesterB,
             List<String> seatingOrder) throws Exception {
         boolean mixed = "MIXED".equals(seatingMode);
+        Map<Long, Set<Integer>> mixedColumnPatterns = rooms.findAllById(ids).stream()
+                .collect(java.util.stream.Collectors.toMap(room -> room.id, this::alternatingColumns));
         List<String> normalizedOrder = null;
         if (seatingOrder != null) {
             if (seatingOrder.size() != usns.size())
@@ -417,85 +444,18 @@ class AllocationService {
                     throw new IllegalArgumentException("Every ranged student in room "
                             + (roomSeats.isEmpty() ? id : roomSeats.get(0).room())
                             + " must map to one of the two selected semesters.");
-                int pairs = Math.min(roomA.size(), roomB.size());
-                List<String> pairedA = roomA.subList(0, pairs), pairedB = roomB.subList(0, pairs);
-                List<Assignment> mixedAssignments = assignMixed(concat(pairedA, pairedB),
-                        roomSeats.stream().filter(mixedSeats::contains).toList(), byRoomSingle.get(id), groups, mixPattern,
-                        semesterA, semesterB);
-                result.addAll(mixedAssignments);
-                String overflowSemester = roomA.size() > roomB.size() ? semesterA : semesterB;
-                List<String> overflow = roomA.size() > roomB.size() ? roomA.subList(pairs, roomA.size())
-                        : roomB.size() > roomA.size() ? roomB.subList(pairs, roomB.size()) : List.of();
-                if (!overflow.isEmpty()) {
-                    List<Seat> singleSeats = seats(ids, false).stream().filter(s -> s.roomId().equals(id)).toList();
-                    List<Seat> available = availableOverflowSeats(singleSeats, mixedAssignments);
-                    if (overflow.size() > available.size())
-                        throw new IllegalArgumentException("Room " + (roomSeats.isEmpty() ? id : roomSeats.get(0).room())
-                                + " has " + available.size() + " remaining single-semester seats for "
-                                + overflow.size() + " overflow students.");
-                    for (int i = 0; i < overflow.size(); i++)
-                        result.add(new Assignment(overflow.get(i), available.get(i), "OVERFLOW"));
+                List<Seat> roomMixedSeats = roomSeats.stream().filter(mixedSeats::contains).toList();
+                List<RoomPlacement> placements = placeMixedRoom(roomMixedSeats, byRoomSingle.get(id),
+                        roomA.size(), roomB.size(), mixPattern, mixedColumnPatterns.getOrDefault(id, Set.of()));
+                int cursorA = 0, cursorB = 0;
+                for (RoomPlacement placement : placements) {
+                    String usn = placement.cohort() == 0 ? roomA.get(cursorA++) : roomB.get(cursorB++);
+                    result.add(new Assignment(usn, placement.seat(), placement.phase()));
                 }
             } else
                 for (int i = 0; i < students.size(); i++)
                     result.add(new Assignment(students.get(i), roomSeats.get(i)));
         }
-        return result;
-    }
-
-    private List<Assignment> assignMixed(List<String> students, List<Seat> roomSeats, List<Seat> singleRoomSeats,
-            Map<String, String> groups, String pattern, String semesterA, String semesterB) {
-        Long roomId = roomSeats.isEmpty() ? null : roomSeats.get(0).roomId();
-        List<List<Seat>> roomLanes = lanes(roomSeats);
-        boolean alternatingColumns = roomSeats.stream().anyMatch(seat -> seat.position() >= 3);
-        List<String> a = students.stream().filter(u -> semesterA.equals(groups.get(u))).toList();
-        List<String> b = students.stream().filter(u -> semesterB.equals(groups.get(u))).toList();
-        if (a.size() + b.size() != students.size())
-            throw new IllegalArgumentException("Every ranged student in room "
-                    + (roomSeats.isEmpty() ? roomId : roomSeats.get(0).room())
-                    + " must map to one of the two selected semesters.");
-        int even = 0, odd = 0;
-        List<Integer> laneParities = new ArrayList<>(roomLanes.size());
-        for (List<Seat> lane : roomLanes) {
-            int parity = laneParity(lane.get(0), alternatingColumns);
-            laneParities.add(parity);
-            if (parity == 0) even += lane.size(); else odd += lane.size();
-        }
-        boolean requestedAFirst = "A_B_A".equals(pattern);
-        boolean aFirst = alternatingColumns
-                ? chooseLanePhase(a.size(), b.size(), even, odd, requestedAFirst)
-                : requestedAFirst;
-        int capacityA = aFirst ? even : odd, capacityB = aFirst ? odd : even;
-        if (a.size() > capacityA || b.size() > capacityB)
-            throw new IllegalArgumentException("Room " + (roomSeats.isEmpty() ? roomId : roomSeats.get(0).room())
-                    + " has alternating section capacity for " + capacityA + " " + semesterA + " and " + capacityB
-                    + " " + semesterB + " students, but the ranges select " + a.size() + " and " + b.size()
-                    + ". Adjust the semester ranges to match the physical column layout.");
-        List<Assignment> result = new ArrayList<>();
-        List<Integer> aLaneIndexes = new ArrayList<>(), bLaneIndexes = new ArrayList<>();
-        for (int i = 0; i < roomLanes.size(); i++)
-            if ((laneParities.get(i) == 0) == aFirst) aLaneIndexes.add(i); else bLaneIndexes.add(i);
-        Set<Seat> singleSeatSet = new HashSet<>(singleRoomSeats);
-        List<Integer> aLaneCounts = fillPreferredLanes(a.size(), roomLanes, aLaneIndexes, singleSeatSet);
-        List<Integer> bLaneCounts = fillPreferredLanes(b.size(), roomLanes, bLaneIndexes, singleSeatSet);
-        Map<Integer, Integer> plannedA = new HashMap<>(), plannedB = new HashMap<>();
-        for (int i = 0; i < aLaneIndexes.size(); i++) plannedA.put(aLaneIndexes.get(i), aLaneCounts.get(i));
-        for (int i = 0; i < bLaneIndexes.size(); i++) plannedB.put(bLaneIndexes.get(i), bLaneCounts.get(i));
-        int cursorA = 0, cursorB = 0;
-        for (int i = 0; i < roomLanes.size(); i++) {
-            boolean laneA = (laneParities.get(i) == 0) == aFirst;
-            List<String> cohort = laneA ? a : b;
-            int cursor = laneA ? cursorA : cursorB;
-            int toAssign = laneA ? plannedA.get(i) : plannedB.get(i);
-            for (Seat seat : roomLanes.get(i)) {
-                if (cursor >= cohort.size() || cursor - (laneA ? cursorA : cursorB) >= toAssign) break;
-                result.add(new Assignment(cohort.get(cursor++), seat, "MIXED"));
-            }
-            if (laneA) cursorA = cursor; else cursorB = cursor;
-        }
-        if (cursorA != a.size() || cursorB != b.size())
-            throw new IllegalArgumentException("Room " + (roomSeats.isEmpty() ? roomId : roomSeats.get(0).room())
-                    + " could not place every selected student in the alternating sections.");
         return result;
     }
 
@@ -564,11 +524,11 @@ class AllocationService {
         String semesterA = semesterCounts.keySet().iterator().next(),
                 semesterB = semesterCounts.keySet().stream().skip(1).findFirst().orElseThrow();
         List<Seat> allSeats = seats(ids, true);
-        Set<Seat> singleSeats = new HashSet<>(seats(ids, false));
+        Set<Seat> validMixedSeats = new HashSet<>(allSeats);
         for (Room room : rooms.findAllById(ids)) {
             List<Seat> roomMixedSeats = allSeats.stream().filter(s -> s.roomId().equals(room.id)).toList();
             List<List<Seat>> roomLanes = lanes(roomMixedSeats);
-            boolean alternatingColumns = roomMixedSeats.stream().anyMatch(seat -> seat.position() >= 3);
+            Set<Integer> roomAlternatingColumns = alternatingColumns(room);
             Map<Seat, Assignment> mixedBySeat = new HashMap<>();
             List<Assignment> overflow = new ArrayList<>();
             Map<String, Long> roomCounts = new HashMap<>();
@@ -584,13 +544,11 @@ class AllocationService {
             long mixedB = mixedBySeat.values().stream().filter(a -> semesterB.equals(groups.get(a.usn()))).count();
             if (mixedA != mixedB)
                 throw new IllegalArgumentException("Room " + room.name + " must have equal semester counts in its mixed phase.");
-            String overflowSemester = roomCounts.getOrDefault(semesterA, 0L) > roomCounts.getOrDefault(semesterB, 0L)
-                    ? semesterA : semesterB;
             String firstSemester = null;
             int firstParity = -1;
             for (List<Seat> lane : roomLanes) {
                 Seat laneSeat = lane.get(0);
-                int parity = laneParity(laneSeat, alternatingColumns);
+                int parity = laneParity(laneSeat, roomAlternatingColumns);
                 String laneSemester = null;
                 for (Seat seat : lane) {
                     Assignment occupant = mixedBySeat.get(seat);
@@ -614,12 +572,8 @@ class AllocationService {
                 if (firstParity < 0) firstParity = parity;
             }
             for (Assignment a : overflow) {
-                if (!singleSeats.contains(a.seat()))
-                    throw new IllegalArgumentException("Room " + room.name + " places overflow outside its single-semester configuration.");
-                if (!overflowSemester.equals(groups.get(a.usn())))
-                    throw new IllegalArgumentException("Room " + room.name + " overflow must contain only its majority semester.");
-                // Overflow occupies otherwise empty single-semester seats. It is not
-                // part of the alternating mixed phase and can use any such position.
+                if (!validMixedSeats.contains(a.seat()))
+                    throw new IllegalArgumentException("Room " + room.name + " places overflow outside its effective mixed capacity.");
             }
         }
     }

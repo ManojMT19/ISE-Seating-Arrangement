@@ -237,6 +237,27 @@ textarea:focus-visible {
 .quiet:hover {
   background: #f2f5f9;
 }
+.destructive {
+  border: 1px solid #ead0d0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #fffafa;
+  color: #a13b3b;
+  font-weight: 600;
+  font-size: 12px;
+  min-height: 38px;
+  padding: 0 14px;
+}
+.destructive:hover {
+  background: #fff0f0;
+  border-color: #d9aaaa;
+}
+.destructive:focus-visible {
+  outline: 2px solid #a13b3b;
+  outline-offset: 2px;
+}
 .stats {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

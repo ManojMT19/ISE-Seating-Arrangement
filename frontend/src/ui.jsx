@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { createSuggestionOffsetStore } from "./suggestionOffset";
+import { effectiveLayout, effectiveCapacity, layoutCapacity } from "./roomLayout";
 import {
   LayoutDashboard,
   DoorOpen,
@@ -58,10 +59,8 @@ function LayoutEditor({ value, onChange, mode }) {
         sum +
         c.benches.reduce((n, b) => {
           const positions =
-            mode === "DEFAULT" && !layout.columnWise
-              ? mixed
-                ? Math.min(3, b.positions)
-                : Math.min(2, b.positions)
+            mode === "DEFAULT"
+              ? mixed && b.positions === 2 ? 3 : b.positions
               : mixed
                 ? b.positions
                 : Math.min(b.positions, b.singlePositions ?? b.positions);
@@ -70,7 +69,7 @@ function LayoutEditor({ value, onChange, mode }) {
             Math.max(
               0,
               positions -
-                (b.blocked || []).filter((p) => p <= positions).length,
+                (mode === "SPECIAL" ? (b.blocked || []).filter((p) => p <= positions).length : 0),
             )
           );
         }, 0),
@@ -220,7 +219,7 @@ function LayoutEditor({ value, onChange, mode }) {
                     />
                   </label>
                 )}
-                <div className="block-row">
+                {mode === "SPECIAL" && <div className="block-row">
                   {Array.from({ length: b.positions }, (_, p) => (
                     <label title={`Position ${p + 1} unavailable`} key={p}>
                       <input
@@ -242,7 +241,7 @@ function LayoutEditor({ value, onChange, mode }) {
                       {p + 1} blocked
                     </label>
                   ))}
-                </div>
+                </div>}
               </div>
             ))}
           </div>
@@ -257,13 +256,13 @@ function LayoutEditor({ value, onChange, mode }) {
                 ...c, benches: c.benches.map((bench) => ({ ...bench, positions, singlePositions: positions }))
               }) });
             }} />
-          <small>{column.benches.length} benches · {column.benches.reduce((n, b) => n + Math.max(0, (+column.benches[0]?.positions || 2) - (b.blocked || []).filter((p) => p <= (+column.benches[0]?.positions || 2)).length), 0)} usable seats</small>
+          <small>{column.benches.length} benches · {column.benches.reduce((n, b) => n + Math.max(0, (+column.benches[0]?.positions || 2) - (mode === "SPECIAL" ? (b.blocked || []).filter((p) => p <= (+column.benches[0]?.positions || 2)).length : 0)), 0)} usable seats</small>
         </label>)}
       </div>}
       <small>
-        Blocked physical positions are unavailable in either exam mode. Regular
-        classrooms use at most 2 configured positions per bench for one semester
-        and at most 3 for two semesters; configured capacities stay hard limits.
+        {mode === "DEFAULT"
+          ? "Default rooms have no blocked seats. Bench counts stay as configured for single-semester exams; mixed-semester exams use 3 seats for benches configured with 2, with alternating 5-3-5 and 3-5-3 columns."
+          : "Special rooms keep their exact bench counts in both exam modes and support blocking individual seats. Mixed rooms with 2 seats per bench use uniform 5-3 columns; 3-seat benches alternate 5-3-5 and 3-5-3."}
       </small>
     </div>
   );
@@ -301,52 +300,6 @@ function semesterSeatStyle(semester, semesterLabels = []) {
     "--semester-seat-border": colour.border,
     "--semester-seat-text": colour.text,
   };
-}
-function effectiveLayout(room, mixed) {
-  const saved = JSON.parse(room.layoutJson || '{"columns":[]}');
-  return {
-    ...saved,
-    columns: saved.columns.map((c) => ({
-      ...c,
-      benches: c.benches.map((b) => {
-        const positions =
-          room.mode === "DEFAULT" && !saved.columnWise
-            ? mixed
-              ? Math.min(3, b.positions)
-              : Math.min(2, b.positions)
-            : mixed
-              ? b.positions
-              : Math.min(b.positions, b.singlePositions ?? b.positions);
-        return {
-          ...b,
-          positions,
-          blocked: (b.blocked || []).filter((p) => p <= positions),
-        };
-      }),
-    })),
-  };
-}
-function effectiveCapacity(room, mixed) {
-  const mixedLayout = effectiveLayout(room, mixed),
-    singleLayout = mixed ? effectiveLayout(room, false) : mixedLayout;
-  return mixedLayout.columns.reduce(
-    (sum, column, ci) =>
-      sum +
-      column.benches.reduce((count, bench, bi) => {
-        const other = singleLayout.columns[ci]?.benches[bi],
-          positions = Math.max(bench.positions, other?.positions || 0),
-          blocked = new Set([...(bench.blocked || []), ...(other?.blocked || [])]);
-        return count + Array.from({ length: positions }, (_, i) => i + 1).filter((p) => !blocked.has(p)).length;
-      }, 0),
-    0,
-  );
-}
-function layoutCapacity(layout) {
-  return layout.columns.reduce(
-    (sum, c) =>
-      sum + c.benches.reduce((n, b) => n + b.positions - b.blocked.length, 0),
-    0,
-  );
 }
 function App() {
   const [page, setPage] = useState("home"),
@@ -2284,6 +2237,23 @@ function App() {
                       >
                         Edit
                       </button>
+                      <button
+                        className="destructive small"
+                        onClick={async () => {
+                          if (!window.confirm(`Delete room “${r.name}”?`)) return;
+                          try {
+                            await api.deleteRoom(r.id);
+                            setRooms((current) => current.filter((room) => room.id !== r.id));
+                            setChosen((current) => current.filter((roomId) => roomId !== r.id));
+                            if (roomForm?.id === r.id) setRoomForm(null);
+                            setToast(`Room “${r.name}” deleted.`);
+                          } catch (error) {
+                            setToast(error.message);
+                          }
+                        }}
+                      >
+                        Delete
+                      </button>
                     </div>
                     <div className="manage-details">
                       <span>
@@ -2296,15 +2266,7 @@ function App() {
                         benches per column
                       </span>
                       <span>
-                        {JSON.parse(r.layoutJson).columns.reduce(
-                          (s, c) =>
-                            s +
-                            c.benches.reduce(
-                              (t, b) => t + b.positions - b.blocked.length,
-                              0,
-                            ),
-                          0,
-                        )}{" "}
+                        {layoutCapacity(effectiveLayout(r, false))}{" "}
                         available seats
                       </span>
                       <button
@@ -2636,7 +2598,7 @@ function App() {
                       (a) => a.seat.roomId === r.id,
                     ),
                     roomCapacity = layoutCapacity(layout),
-                    roomUnused = roomCapacity - roomAssignments.length,
+                    roomUnused = Math.max(0, roomCapacity - roomAssignments.length),
                     roomEligible = JSON.parse(
                       active.studentsJson || "[]",
                     ).filter((u) =>

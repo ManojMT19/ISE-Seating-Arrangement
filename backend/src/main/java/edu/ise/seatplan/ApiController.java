@@ -34,18 +34,46 @@ class ApiController {
             r.layoutJson = Layout.defaultLayout(4, 5, 2);
         if (r.floor == 0)
             r.floor = 6;
+        clearDefaultBlockedSeats(r);
         return rooms.save(r);
     }
 
     @PutMapping("/rooms/{id}")
-    Room editRoom(@PathVariable Long id, @RequestBody Room r) {
+    Room editRoom(@PathVariable Long id, @RequestBody Room r) throws Exception {
         r.id = id;
+        clearDefaultBlockedSeats(r);
         return rooms.save(r);
     }
 
+    private void clearDefaultBlockedSeats(Room room) throws Exception {
+        if (!"DEFAULT".equalsIgnoreCase(room.mode) || room.layoutJson == null) return;
+        Layout layout = Json.layout(room.layoutJson);
+        room.layoutJson = Json.write(new Layout(layout.columns().stream()
+                .map(c -> new Column(c.benches().stream()
+                        .map(b -> new Bench(b.positions(), List.of(), b.singlePositions())).toList()))
+                .toList(), layout.orientation(), layout.columnWise()));
+    }
+
     @DeleteMapping("/rooms/{id}")
-    void deleteRoom(@PathVariable Long id) {
-        rooms.deleteById(id);
+    ResponseEntity<?> deleteRoom(@PathVariable Long id) throws Exception {
+        Room room = rooms.findById(id).orElse(null);
+        if (room == null)
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "Room not found."));
+        boolean referenced = exams.findAll().stream().filter(exam -> exam.saved).anyMatch(exam -> {
+            try {
+                List<Long> roomIds = Json.read(exam.roomIdsJson == null ? "[]" : exam.roomIdsJson,
+                        new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                List<Assignment> savedAssignments = Json.assignments(exam.assignmentsJson == null ? "[]" : exam.assignmentsJson);
+                return roomIds.contains(id) || savedAssignments.stream().anyMatch(a -> Objects.equals(a.seat().roomId(), id));
+            } catch (Exception error) {
+                throw new IllegalStateException("Could not verify saved room references.", error);
+            }
+        });
+        if (referenced)
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", "Cannot delete room '" + room.name
+                    + "' because it is used in existing saved arrangements. Delete those arrangements first."));
+        rooms.delete(room);
+        return ResponseEntity.noContent().build();
     }
 
     @PostMapping("/rooms/sample")

@@ -14,6 +14,7 @@ export const api = {
   exams: () => request("/exams"),
   exam: (id) => request(`/exams/${id}`),
   deleteExam: (id) => request(`/exams/${id}`, { method: "DELETE" }),
+  deleteRoom: (id) => request(`/rooms/${id}`, { method: "DELETE" }),
   create: (x) =>
     request("/exams", {
       method: "POST",
